@@ -989,7 +989,6 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 	#if (commonjs && !nodejs)
 	@:noCompletion private var __cursor:LimeMouseCursor;
 	#end
-	@:noCompletion private var __deltaTime:Float;
 	@:noCompletion private var __dirty:Bool;
 	@:noCompletion private var __displayMatrix:Matrix;
 
@@ -1016,6 +1015,7 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 	@:noCompletion private var __invalidated:Bool;
 	@:noCompletion private var __lastClickTime:Int;
 	@:noCompletion private var __lastClickTarget:InteractiveObject;
+	@:noCompletion private var __lastFrameTime:Float = -1;
 	@:noCompletion private var __logicalWidth:Int;
 	@:noCompletion private var __logicalHeight:Int;
 	@:noCompletion private var __desiredLogicalWidth:Int;
@@ -1126,7 +1126,6 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 		__colorString = "#FFFFFF";
 		__contentsScaleFactor = 1;
 		__currentTabOrderIndex = 0;
-		__deltaTime = 0;
 		__displayState = NORMAL;
 		__mouseX = 0;
 		__mouseY = 0;
@@ -1362,36 +1361,69 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 	public function setOrientation(newOrientation:StageOrientation):Void {}
 
 	@SuppressWarnings("checkstyle:Dynamic")
-	@:noCompletion private function __broadcastEvent(event:Event):Void
+	@:noCompletion private function __broadcastEvent(type:String):Void
 	{
-		if (DisplayObject.__broadcastEvents.exists(event.type))
+		var dispatchers = DisplayObject.__broadcastEvents.get(type);
+		if (dispatchers == null || dispatchers.objects.length == 0) return;
+
+		var count = dispatchers.begin();
+		#if openfl_pool_events
+		// ENTER_UPDATE has always allowed listeners to retain the event.
+		var pooledEvent = type == Event.ENTER_UPDATE ? null : Event.__pool.get();
+		#end
+
+		try
 		{
-			var dispatchers = DisplayObject.__broadcastEvents.get(event.type);
-
-			for (dispatcher in dispatchers)
+			for (index in 0...count)
 			{
-				// TODO: Way to resolve dispatching occurring if object not on stage
-				// and there are multiple stage objects running in HTML5?
+				var dispatcher = dispatchers.objects[index];
+				// Broadcasts also reach listeners outside the display list.
+				if (dispatcher == null || (dispatcher.stage != this && dispatcher.stage != null)) continue;
 
-				if (dispatcher.stage == this || dispatcher.stage == null)
+				#if openfl_pool_events
+				var event = pooledEvent;
+				if (event == null) event = new Event(type);
+				else
 				{
-					if (__uncaughtErrorEvents.__enabled)
-					{
-						try
-						{
-							dispatcher.__dispatch(event);
-						}
-						catch (e:Dynamic)
-						{
-							__handleError(e);
-						}
-					}
-					else
-					{
-						dispatcher.__dispatch(event);
-					}
+					event.__init();
+					event.type = type;
 				}
+				#else
+				var event = new Event(type);
+				#end
+				__dispatchBroadcastEvent(dispatcher, event);
 			}
+		}
+		catch (error:Dynamic)
+		{
+			dispatchers.end();
+			#if openfl_pool_events
+			if (pooledEvent != null) Event.__pool.release(pooledEvent);
+			#end
+			throw error;
+		}
+		dispatchers.end();
+		#if openfl_pool_events
+		if (pooledEvent != null) Event.__pool.release(pooledEvent);
+		#end
+	}
+
+	@SuppressWarnings("checkstyle:Dynamic")
+	@:noCompletion private function __dispatchBroadcastEvent(dispatcher:DisplayObject, event:Event):Void
+	{
+		if (!__uncaughtErrorEvents.__enabled)
+		{
+			dispatcher.__dispatch(event);
+			return;
+		}
+
+		try
+		{
+			dispatcher.__dispatch(event);
+		}
+		catch (error:Dynamic)
+		{
+			__handleError(error);
 		}
 	}
 
@@ -2190,20 +2222,7 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 	{
 		if (window != null)
 		{
-			var event:Event = null;
-
-			#if openfl_pool_events
-			event = Event.__pool.get();
-			event.type = Event.DEACTIVATE;
-			#else
-			event = new Event(Event.DEACTIVATE);
-			#end
-
-			__broadcastEvent(event);
-
-			#if openfl_pool_events
-			Event.__pool.release(event);
-			#end
+			__broadcastEvent(Event.DEACTIVATE);
 		}
 	}
 
@@ -2370,26 +2389,13 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 		#end
 		var cancelled = false;
 
-		var event:Event = null;
-
 		var shouldRender = #if !openfl_disable_display_render (__renderer != null #if !openfl_always_render && (__renderDirty || __forceRender) #end) #else false #end;
 
 		if (__invalidated && shouldRender)
 		{
 			__invalidated = false;
 
-			#if openfl_pool_events
-			event = Event.__pool.get();
-			event.type = Event.RENDER;
-			#else
-			event = new Event(Event.RENDER);
-			#end
-
-			__broadcastEvent(event);
-
-			#if openfl_pool_events
-			Event.__pool.release(event);
-			#end
+			__broadcastEvent(Event.RENDER);
 			#if (cpp && lime)
 			// A render listener can resize the window after the initial size check.
 			__syncScaledDrawableSize();
@@ -2546,16 +2552,41 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 		return cancelled;
 	}
 
-	//仅仅负责广播ENTER_UPDATE事件
 	@:noCompletion private function __onLimeOnlyUpdate():Void
 	{
-		__broadcastEvent(new Event(Event.ENTER_UPDATE));
+		__broadcastEvent(Event.ENTER_UPDATE);
 	}
 
+	@:noCompletion private function __getFrameDelta(now:Float):Float
+	{
+		var previousTime = __lastFrameTime;
+		__lastFrameTime = now;
+		return previousTime < 0 ? 0 : Math.max(0, now - previousTime) * 1000;
+	}
+
+	@SuppressWarnings("checkstyle:Dynamic")
 	@:noCompletion private function __onLimeRender(context:RenderContext):Void
 	{
 		if (__rendering) return;
 		__rendering = true;
+
+		try
+		{
+			__renderFrame(context);
+		}
+		catch (error:Dynamic)
+		{
+			__rendering = false;
+			throw error;
+		}
+
+		__rendering = false;
+	}
+
+	@:noCompletion private function __renderFrame(context:RenderContext):Void
+	{
+		// Update and draw can run at different rates. Use time between draw callbacks.
+		var deltaTime = __getFrameDelta(haxe.Timer.stamp());
 
 		#if hxtelemetry
 		Telemetry.__advanceFrame();
@@ -2565,43 +2596,12 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 		Context3DStats.resetDrawCalls();
 		#end
 
-		var event:Event = null;
-
-		#if openfl_pool_events
-		event = Event.__pool.get();
-		event.type = Event.ENTER_FRAME;
-
-		__broadcastEvent(event);
-
-		Event.__pool.release(event);
-		// FRAME_CONSTRUCTED and EXIT_FRAME normally have no listeners in games.
-		// Avoid two pool round-trips per presentation while preserving dynamic
-		// listeners used by tooling or mods.
-		if (DisplayObject.__broadcastEvents.exists(Event.FRAME_CONSTRUCTED))
-		{
-			event = Event.__pool.get();
-			event.type = Event.FRAME_CONSTRUCTED;
-			__broadcastEvent(event);
-			Event.__pool.release(event);
-		}
-		if (DisplayObject.__broadcastEvents.exists(Event.EXIT_FRAME))
-		{
-			event = Event.__pool.get();
-			event.type = Event.EXIT_FRAME;
-			__broadcastEvent(event);
-			Event.__pool.release(event);
-		}
-		#else
-		__broadcastEvent(new Event(Event.ENTER_FRAME));
-		if (DisplayObject.__broadcastEvents.exists(Event.FRAME_CONSTRUCTED))
-			__broadcastEvent(new Event(Event.FRAME_CONSTRUCTED));
-		if (DisplayObject.__broadcastEvents.exists(Event.EXIT_FRAME))
-			__broadcastEvent(new Event(Event.EXIT_FRAME));
-		#end
+		__broadcastEvent(Event.ENTER_FRAME);
+		__broadcastEvent(Event.FRAME_CONSTRUCTED);
+		__broadcastEvent(Event.EXIT_FRAME);
 
 		__renderable = true;
-		__enterFrame(__deltaTime);
-		__deltaTime = 0;
+		__enterFrame(deltaTime);
 
 		var cancelled = __render(context);
 		if (cancelled)
@@ -2617,11 +2617,11 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 		}
 		#end
 
-		__rendering = false;
 	}
 
 	@:noCompletion private function __onLimeRenderContextLost():Void
 	{
+		__lastFrameTime = -1;
 		__renderer = null;
 		context3D = null;
 
@@ -2633,6 +2633,7 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 
 	@:noCompletion private function __onLimeRenderContextRestored(context:RenderContext):Void
 	{
+		__lastFrameTime = -1;
 		__lastCompositeTime = 0;
 		__createRenderer();
 
@@ -2746,14 +2747,13 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 
 	@:noCompletion private function __onLimeUpdate(deltaTime:Float):Void
 	{
-		__deltaTime = deltaTime;
-
 		__dispatchPendingMouseEvent();
 	}
 
 	@:noCompletion private function __onLimeWindowActivate(window:Window):Void
 	{
 		if (this.window == null || this.window != window) return;
+		__lastFrameTime = -1;
 
 		// __broadcastEvent (new Event (Event.ACTIVATE));
 	}
@@ -2767,20 +2767,7 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 
 		__primaryTouch = null;
 
-		var event:Event = null;
-
-		#if openfl_pool_events
-		event = Event.__pool.get();
-		event.type = Event.DEACTIVATE;
-		#else
-		event = new Event(Event.DEACTIVATE);
-		#end
-
-		__broadcastEvent(event);
-
-		#if openfl_pool_events
-		Event.__pool.release(event);
-		#end
+		__broadcastEvent(Event.DEACTIVATE);
 	}
 
 	@:noCompletion private function __onLimeWindowCreate(window:Window):Void
@@ -2818,6 +2805,7 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 	@:noCompletion private function __onLimeWindowDeactivate(window:Window):Void
 	{
 		if (this.window == null || this.window != window) return;
+		__lastFrameTime = -1;
 
 		// __primaryTouch = null;
 		// __broadcastEvent (new Event (Event.DEACTIVATE));
@@ -2840,26 +2828,14 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 	@:noCompletion private function __onLimeWindowFocusIn(window:Window):Void
 	{
 		if (this.window == null || this.window != window) return;
+		__lastFrameTime = -1;
 
 		#if !desktop
 		// TODO: Is this needed?
 		__renderDirty = true;
 		#end
 
-		var event:Event = null;
-
-		#if openfl_pool_events
-		event = Event.__pool.get();
-		event.type = Event.ACTIVATE;
-		#else
-		event = new Event(Event.ACTIVATE);
-		#end
-
-		__broadcastEvent(event);
-
-		#if openfl_pool_events
-		Event.__pool.release(event);
-		#end
+		__broadcastEvent(Event.ACTIVATE);
 
 		#if !desktop
 		focus = __cacheFocus;
@@ -2869,23 +2845,11 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 	@:noCompletion private function __onLimeWindowFocusOut(window:Window):Void
 	{
 		if (this.window == null || this.window != window) return;
+		__lastFrameTime = -1;
 
 		__primaryTouch = null;
 
-		var event:Event = null;
-
-		#if openfl_pool_events
-		event = Event.__pool.get();
-		event.type = Event.DEACTIVATE;
-		#else
-		event = new Event(Event.DEACTIVATE);
-		#end
-
-		__broadcastEvent(event);
-
-		#if openfl_pool_events
-		Event.__pool.release(event);
-		#end
+		__broadcastEvent(Event.DEACTIVATE);
 
 		var currentFocus = focus;
 		focus = null;
@@ -2936,6 +2900,7 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 	@:noCompletion private function __onLimeWindowMinimize(window:Window):Void
 	{
 		if (this.window == null || this.window != window) return;
+		__lastFrameTime = -1;
 
 		// __primaryTouch = null;
 		// __broadcastEvent (new Event (Event.DEACTIVATE));
@@ -2972,6 +2937,7 @@ class Stage extends DisplayObjectContainer #if lime implements IModule #end
 	@:noCompletion private function __onLimeWindowRestore(window:Window):Void
 	{
 		if (this.window == null || this.window != window) return;
+		__lastFrameTime = -1;
 
 		if (__wasFullscreen && !window.fullscreen)
 		{

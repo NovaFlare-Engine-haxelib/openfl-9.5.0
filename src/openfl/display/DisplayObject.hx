@@ -202,7 +202,7 @@ class DisplayObject extends EventDispatcher implements IBitmapDrawable #if (open
 	@:noCompletion private static var updateQueue:Array<DisplayObject> = [];
 	#end
 
-	@:noCompletion private static var __broadcastEvents:Map<String, Array<DisplayObject>> = new Map();
+	@:noCompletion private static var __broadcastEvents:Map<String, BroadcastDispatchers> = new Map();
 	@:noCompletion private static var __initStage:Stage;
 	@:noCompletion private static var __instanceCount:Int = 0;
 
@@ -1165,16 +1165,15 @@ class DisplayObject extends EventDispatcher implements IBitmapDrawable #if (open
 		switch (type)
 		{
 			case Event.ACTIVATE, Event.DEACTIVATE, Event.ENTER_UPDATE, Event.ENTER_FRAME, Event.EXIT_FRAME, Event.FRAME_CONSTRUCTED, Event.RENDER:
-				if (!__broadcastEvents.exists(type))
+				if (listener != null)
 				{
-					__broadcastEvents.set(type, []);
-				}
-
-				var dispatchers = __broadcastEvents.get(type);
-
-				if (dispatchers.indexOf(this) == -1)
-				{
-					dispatchers.push(this);
+					var dispatchers = __broadcastEvents.get(type);
+					if (dispatchers == null)
+					{
+						dispatchers = new BroadcastDispatchers();
+						__broadcastEvents.set(type, dispatchers);
+					}
+					dispatchers.add(this);
 				}
 
 			case RenderEvent.CLEAR_DOM, RenderEvent.RENDER_CAIRO, RenderEvent.RENDER_CANVAS, RenderEvent.RENDER_DOM, RenderEvent.RENDER_OPENGL:
@@ -2542,6 +2541,65 @@ class DisplayObject extends EventDispatcher implements IBitmapDrawable #if (open
 		if (value != value) value = 0.0; // flash converts NaN to 0.0
 		if (value != __transform.ty) __setTransformDirty();
 		return __transform.ty = value;
+	}
+}
+
+@:noCompletion
+private class BroadcastDispatchers
+{
+	public var objects(default, null):Array<DisplayObject> = [];
+
+	private var activeDispatches:Int = 0;
+	private var hasRemovedObjects:Bool = false;
+
+	public function new() {}
+
+	public function add(dispatcher:DisplayObject):Void
+	{
+		if (objects.indexOf(dispatcher) == -1)
+		{
+			objects.push(dispatcher);
+		}
+	}
+
+	public function remove(dispatcher:DisplayObject):Void
+	{
+		if (activeDispatches == 0)
+		{
+			objects.remove(dispatcher);
+			return;
+		}
+
+		var index = objects.indexOf(dispatcher);
+		if (index != -1)
+		{
+			// Keep active dispatch indexes valid until every dispatch finishes.
+			objects[index] = null;
+			hasRemovedObjects = true;
+		}
+	}
+
+	public function begin():Int
+	{
+		activeDispatches++;
+		return objects.length;
+	}
+
+	public function end():Void
+	{
+		activeDispatches--;
+		if (activeDispatches != 0 || !hasRemovedObjects) return;
+
+		var remaining = 0;
+		for (dispatcher in objects)
+		{
+			if (dispatcher != null)
+			{
+				objects[remaining++] = dispatcher;
+			}
+		}
+		objects.resize(remaining);
+		hasRemovedObjects = false;
 	}
 }
 #else
